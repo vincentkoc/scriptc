@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 60
     env:
       PARENT_SHA: 39605f383b68abdd0743b7deaf8954b43ac9dc2d
-      CANDIDATE_SHA: 2c2cf1656b5bec417afc6ec2e89e938dea73cb8b
+      CANDIDATE_SHA: 82188e9e43ffb3583a3b0dc4f53fa5c16ff7416a
       SCRIPTC_TEST_WORKERS: "1"
     steps:
       - name: Check out the candidate
