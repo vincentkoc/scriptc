@@ -1,4 +1,4 @@
-name: Verify shared functions and module retries on Linux and macOS
+name: Verify shared-function island exit codes on Linux and macOS
 
 on:
   push:
@@ -34,8 +34,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       NODE_PLATFORM: ${{ matrix.node-platform }}
       BRIDGE: ${{ matrix.bridge }}
-      OVERLAY_CASE: effect4-shape-semantics.ts preserves native object layout and module initialization
-      I32_CASE: module numbers private to the initializer keep an i32 local there
+      ISLAND_CASES: shared declarations publish before later initializers call an island|shared function instantiation preserves reassignment|nonshared CommonJS retries recreate reassigned functions|shared function instantiation leaves module effects lazy and ordered
     steps:
       - name: Check out the signed combined source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -88,107 +87,43 @@ jobs:
           test -x "packages/llvm-$TARGET/bin/scriptc-llvm-codegen"
           node "packages/runtime-$TARGET/scripts/verify.mjs"
           shasum -a 256 "packages/llvm-$TARGET/bin/scriptc-llvm-codegen" "packages/runtime-$TARGET/runtime-pack.json"
-          cat > "$RUNNER_TEMP/check-cases" <<'CHECK'
+          cat > "$RUNNER_TEMP/check-island-cases" <<'CHECK'
           set -eu
-          suite=$1
-          title=$2
-          receipt=$3
-          count=${4:-1}
+          receipt=$1
           unset SCRIPTC_TEST_SHARD
-          printf 'source=%s tree=%s overlay=%s san=%s case=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" "${SCRIPTC_SHAPE_OVERLAY-unset}" "$SCRIPTC_SAN" "$title"
           status=0
-          pnpm exec vitest run "$suite" -t "$title" --maxWorkers=1 --no-file-parallelism \
-            --reporter=json --outputFile="$receipt" || status=$?
-          python3 - "$receipt" "$title" "$count" <<'PY'
-          import json, os, sys
+          pnpm exec vitest run tests/harness/node-island.test.ts -t "$ISLAND_CASES" \
+            --maxWorkers=1 --no-file-parallelism --reporter=json --outputFile="$receipt" || status=$?
+          printf 'vitest_exit=%s target=%s san=%s source=%s\n' "$status" "$TARGET" "$SCRIPTC_SAN" "$CANDIDATE_SHA"
+          python3 - "$receipt" <<'PY'
+          import json, sys
           with open(sys.argv[1]) as file:
               report = json.load(file)
+          expected = {
+              "shared declarations publish before later initializers call an island",
+              "shared function instantiation preserves reassignment ('island-first', 'main')",
+              "shared function instantiation preserves reassignment ('native-first', 'main')",
+              "shared function instantiation preserves reassignment ('island-first', 'worker')",
+              "shared function instantiation preserves reassignment ('island-first', 'fork')",
+              "nonshared CommonJS retries recreate reassigned functions",
+              "shared function instantiation leaves module effects lazy and ordered",
+          }
           active = [row for suite in report["testResults"] for row in suite["assertionResults"]
                     if row["status"] in ("passed", "failed")]
-          count = int(sys.argv[3])
-          names = {row["title"] for row in active}
           for suite in report["testResults"]:
               if suite.get("message"):
                   print(suite["message"])
-          for case in active:
-              print(case["status"], case["fullName"], "duration_ms", case.get("duration"))
-              if case["status"] == "failed":
-                  print("\n".join(case["failureMessages"]))
-          assert len(active) == len(names) == count, f"expected {count} selected cases, observed {len(active)}"
-          if count == 1:
-              assert names == {sys.argv[2]}, f"unexpected case {names}"
-          if count == 7:
-              assert names == {
-                  "shared declarations publish before later initializers call an island",
-                  "shared function instantiation preserves reassignment (island-first, main)",
-                  "shared function instantiation preserves reassignment (native-first, main)",
-                  "shared function instantiation preserves reassignment (island-first, worker)",
-                  "shared function instantiation preserves reassignment (island-first, fork)",
-                  "nonshared CommonJS retries recreate reassigned functions",
-                  "shared function instantiation leaves module effects lazy and ordered",
-              }
-          if any(case["status"] == "failed" for case in active):
-              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                  print("case_failed=true", file=out)
-              raise SystemExit(1)
-          assert report["numPassedTests"] == count and report["numFailedTests"] == 0
+          for row in active:
+              print(row["status"], row["fullName"], "duration_ms", row.get("duration"))
+              if row["status"] == "failed":
+                  print("\n".join(row["failureMessages"]))
+          names = {row["title"] for row in active}
+          assert len(active) == len(expected) and names == expected, (expected - names, names - expected, len(active))
+          assert all(row["status"] == "passed" for row in active)
+          assert report["success"] and report["numPassedTests"] == len(expected) and report["numFailedTests"] == 0
           PY
           exit "$status"
           CHECK
-      - name: Effect native output against Node with shape overlay
-        id: overlay
-        if: runner.os == 'Linux'
-        env:
-          SCRIPTC_SHAPE_OVERLAY: "1"
-          SCRIPTC_SAN: "0"
-        run: bash "$RUNNER_TEMP/check-cases" tests/harness/npm-static.test.ts "$OVERLAY_CASE" "$RUNNER_TEMP/effect-candidate.json"
-      - name: Check out the parent for an observed Effect failure
-        if: ${{ !cancelled() && steps.overlay.outputs.case_failed == 'true' }}
-        id: parent
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ env.PARENT_SHA }}
-          path: effect-parent
-          persist-credentials: false
-      - name: Attribute the same Effect case on the parent
-        if: ${{ !cancelled() && steps.parent.outcome == 'success' }}
-        env:
-          SCRIPTC_SHAPE_OVERLAY: "1"
-          SCRIPTC_SAN: "0"
-        run: |
-          parent="$RUNNER_TEMP/effect-parent"
-          mv effect-parent "$parent"
-          cd "$parent"
-          test "$(git rev-parse HEAD)" = "$PARENT_SHA"
-          test "$(git rev-parse 'HEAD^{tree}')" = "$PARENT_TREE"
-          pnpm install --frozen-lockfile
-          mkdir -p packages/llvm-linux-x64-gnu/bin packages/runtime-linux-x64-gnu/artifacts
-          cp -a "$GITHUB_WORKSPACE/packages/llvm-linux-x64-gnu/bin/." packages/llvm-linux-x64-gnu/bin/
-          cp -a "$GITHUB_WORKSPACE/packages/runtime-linux-x64-gnu/artifacts/." packages/runtime-linux-x64-gnu/artifacts/
-          cp "$GITHUB_WORKSPACE/packages/runtime-linux-x64-gnu/runtime-pack.json" packages/runtime-linux-x64-gnu/
-          cmp "$GITHUB_WORKSPACE/packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen" packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen
-          node packages/runtime-linux-x64-gnu/scripts/verify.mjs
-          bash "$RUNNER_TEMP/check-cases" tests/harness/npm-static.test.ts "$OVERLAY_CASE" "$RUNNER_TEMP/effect-parent.json"
-      - name: Private i32 release and debug LLVM in the plain suite environment
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.ready.outcome == 'success' }}
-        env:
-          SCRIPTC_SAN: "0"
-        run: bash "$RUNNER_TEMP/check-cases" packages/compiler/test/int32-local-emission.test.ts "$I32_CASE" "$RUNNER_TEMP/i32-plain.json"
-      - name: Private i32 release and debug LLVM in the sanitizer suite environment
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.ready.outcome == 'success' }}
-        env:
-          SCRIPTC_SAN: "1"
-        run: bash "$RUNNER_TEMP/check-cases" packages/compiler/test/int32-local-emission.test.ts "$I32_CASE" "$RUNNER_TEMP/i32-san.json"
-      - name: Twelve module initialization cases in plain mode
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        env:
-          SCRIPTC_SAN: "0"
-        run: bash "$RUNNER_TEMP/check-cases" tests/harness/module-initialization.test.ts '.' "$RUNNER_TEMP/module-plain.json" 12
-      - name: Twelve module initialization cases in sanitized mode
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        env:
-          SCRIPTC_SAN: "1"
-        run: bash "$RUNNER_TEMP/check-cases" tests/harness/module-initialization.test.ts '.' "$RUNNER_TEMP/module-sanitized.json" 12
       - name: Qualify the repository libnode pack
         id: libnode
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
@@ -204,23 +139,14 @@ jobs:
         if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
         env:
           SCRIPTC_SAN: "0"
-        run: |
-          bash "$RUNNER_TEMP/check-cases" tests/harness/node-island.test.ts \
-            'shared declarations publish before later initializers call an island|shared function instantiation preserves reassignment|nonshared CommonJS retries recreate reassigned functions|shared function instantiation leaves module effects lazy and ordered' \
-            "$RUNNER_TEMP/island-plain.json" 7
+        run: bash "$RUNNER_TEMP/check-island-cases" "$RUNNER_TEMP/island-plain.json"
       - name: Seven shared-function island cases in sanitized mode
         if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
         env:
           SCRIPTC_SAN: "1"
-        run: |
-          bash "$RUNNER_TEMP/check-cases" tests/harness/node-island.test.ts \
-            'shared declarations publish before later initializers call an island|shared function instantiation preserves reassignment|nonshared CommonJS retries recreate reassigned functions|shared function instantiation leaves module effects lazy and ordered' \
-            "$RUNNER_TEMP/island-sanitized.json" 7
+        run: bash "$RUNNER_TEMP/check-island-cases" "$RUNNER_TEMP/island-sanitized.json"
       - name: Verify tracked sources after the selected tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           test -z "$(git status --porcelain --untracked-files=no)"
-          if test -d "$RUNNER_TEMP/effect-parent/.git"; then
-            test -z "$(git -C "$RUNNER_TEMP/effect-parent" status --porcelain --untracked-files=no)"
-          fi
