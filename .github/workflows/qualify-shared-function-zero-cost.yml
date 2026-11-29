@@ -1,4 +1,4 @@
-name: Compare the first shared-function zero-cost shard
+name: Attribute shared-function corpus differences
 
 on:
   push:
@@ -17,6 +17,9 @@ jobs:
       HEAD_SHA: b7555d251edce92d441e8ec21e8858cce84bb161
       PREVIEW: fad1bed403675aa899c2afa8e229971747c0f3b1
       PREVIEW_TREE: c1163e0cc41a08e9b3794e41864c608ef38f26d5
+      PARENT_HEAD: 82188e9e43ffb3583a3b0dc4f53fa5c16ff7416a
+      PARENT_PREVIEW: 00d8ac1cdfea801d8537a58f29f7480ba267054b
+      PARENT_TREE: 3aa33905b2a463ceb2614c64eccf8eec7488011c
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - name: Check out the frozen upstream merge preview
@@ -33,10 +36,23 @@ jobs:
           ref: ${{ env.BASE }}
           path: comparison-baseline
           persist-credentials: false
-      - name: Verify both revisions and their common build inputs
+      - name: Check out the CommonJS parent on the same upstream base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: vercel-labs/scriptc
+          ref: ${{ env.PARENT_PREVIEW }}
+          path: comparison-parent
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify all three revisions and their common build inputs
         run: |
           mv comparison-baseline "$RUNNER_TEMP/baseline"
+          mv comparison-parent "$RUNNER_TEMP/parent"
           test "$(git -C "$RUNNER_TEMP/baseline" rev-parse HEAD)" = "$BASE"
+          test "$(git -C "$RUNNER_TEMP/parent" rev-parse HEAD)" = "$PARENT_PREVIEW"
+          test "$(git -C "$RUNNER_TEMP/parent" rev-parse 'HEAD^{tree}')" = "$PARENT_TREE"
+          test "$(git -C "$RUNNER_TEMP/parent" show -s --format=%P HEAD)" = "$BASE $PARENT_HEAD"
+          git -C "$RUNNER_TEMP/parent" diff --exit-code "$BASE" HEAD -- .github/actions .node-version package.json pnpm-lock.yaml pnpm-workspace.yaml ':(glob)**/package.json' scripts native benchmarks tests/corpus tests/fixtures/self-hosting ':(glob)packages/runtime*/**' ':(glob)packages/llvm-*/**' ':(glob)packages/libnode-*/**'
           test "$(git rev-parse HEAD)" = "$PREVIEW"
           test "$(git rev-parse 'HEAD^{tree}')" = "$PREVIEW_TREE"
           test "$(git show -s --format=%P HEAD)" = "$BASE $HEAD_SHA"
@@ -65,53 +81,80 @@ jobs:
           test "$(pnpm --version)" = 11.1.3
           test -s "$SCRIPTC_LIBNODE/manifest.json"
           test -s "$SCRIPTC_LIBNODE/libscr_node_bridge.so"
-          for part in packages/llvm-linux-x64-gnu/bin packages/runtime-linux-x64-gnu/artifacts \
-              packages/runtime-linux-x64-gnu/runtime-pack.json; do
-            cp -aT "$part" "$RUNNER_TEMP/baseline/$part"
-            diff --brief --recursive "$part" "$RUNNER_TEMP/baseline/$part"
+          for tree in baseline parent; do
+            destination="$RUNNER_TEMP/$tree"
+            for part in packages/llvm-linux-x64-gnu/bin packages/runtime-linux-x64-gnu/artifacts \
+                packages/runtime-linux-x64-gnu/runtime-pack.json; do
+              cp -aT "$part" "$destination/$part"
+              diff --brief --recursive "$part" "$destination/$part"
+            done
+            (cd "$destination" && pnpm install --frozen-lockfile && node packages/runtime-linux-x64-gnu/scripts/verify.mjs && pnpm build)
           done
           pnpm build
-          cd "$RUNNER_TEMP/baseline"
-          pnpm install --frozen-lockfile
-          node packages/runtime-linux-x64-gnu/scripts/verify.mjs
-          pnpm build
-      - name: Compare shard one using the repository gate and its own inventory
+      - name: Compare the nine reported programs and one unchanged control
         run: |
           ulimit -c 0
-          mkdir "$RUNNER_TEMP/zero-cost-results"
           result="$RUNNER_TEMP/zero-cost-results"
-          gate=(node scripts/zero-cost-gate.mjs "--baseline=$RUNNER_TEMP/baseline" \
-                "--candidate=$GITHUB_WORKSPACE" --programs=baseline "--set=bench,corpus" \
-                --corpus=ts --shard=1/8 --jobs=1 --timing-runs=5 --max-time-growth=2 --max-size-growth=0)
-          "${gate[@]}" --list > "$result/programs.txt"
-          status=0
-          "${gate[@]}" "--json=$result/report.json" || status=$?
-          printf 'gate_exit=%s base=%s preview=%s shard=1/8\n' "$status" "$BASE" "$PREVIEW" | tee "$result/exit.txt"
-          python3 - "$result" "$status" <<'PY'
-          import json, os, pathlib, subprocess, sys
-          path = pathlib.Path(sys.argv[1])
-          expected = (path / "programs.txt").read_text().splitlines()
-          report = json.loads((path / "report.json").read_text())
-          rows = report["programs"]
-          assert expected and len(expected) == len(set(expected))
-          assert sorted(expected) == sorted(row["id"] for row in rows)
-          assert {key.split("/")[0] for key in expected} == {"bench", "corpus"}
-          assert report["allow"] is None and report["allowPrograms"] is None and report["runtime"] is None
-          for side, root in [("baseline", pathlib.Path(os.environ["RUNNER_TEMP"]) / "baseline"),
-                             ("candidate", pathlib.Path(os.environ["GITHUB_WORKSPACE"]))]:
-              revision = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=root, text=True).strip()
-              assert report["trees"][side]["revision"] == revision
-          print("programs", len(rows), "counts", report["counts"], "verdict", report["verdict"])
-          for failure in report["failures"]:
-              print(failure)
-          assert int(sys.argv[2]) == (0 if report["verdict"] == "pass" else 1)
+          mkdir "$result"
+          only='^corpus/(6819-node-island-fenced|6825-node-island-init-fence|8411-dynamic-base-keyed-instances|9554-typeroots-named-types|9930-node-island-var-require-call|9995-buffer-alloc-untyped-fill|cjs-class-hierarchy-npm|cjs-namespace-import-assigning|define-node-env|readable-from-inferred-class)/main[.]ts$'
+          for pair in base-parent parent-combined base-combined; do
+            case "$pair" in
+              base-parent) old="$RUNNER_TEMP/baseline"; new="$RUNNER_TEMP/parent" ;;
+              parent-combined) old="$RUNNER_TEMP/parent"; new="$GITHUB_WORKSPACE" ;;
+              base-combined) old="$RUNNER_TEMP/baseline"; new="$GITHUB_WORKSPACE" ;;
+            esac
+            gate=(node scripts/zero-cost-gate.mjs "--baseline=$old" "--candidate=$new"
+                  --programs=baseline --set=corpus --corpus=ts "--only=$only"
+                  --jobs=1 --timing-runs=0 --max-time-growth=2 --max-size-growth=0)
+            "${gate[@]}" --list > "$result/$pair.txt"
+            status=0
+            "${gate[@]}" "--json=$result/$pair.json" || status=$?
+            printf '%s %s\n' "$pair" "$status" | tee -a "$result/exits.txt"
+          done
+          python3 - "$result" <<'PY'
+          import json, os, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          control = "corpus/6819-node-island-fenced/main.ts"
+          affected = {
+              "corpus/6825-node-island-init-fence/main.ts",
+              "corpus/8411-dynamic-base-keyed-instances/main.ts",
+              "corpus/9554-typeroots-named-types/main.ts",
+              "corpus/9930-node-island-var-require-call/main.ts",
+              "corpus/9995-buffer-alloc-untyped-fill/main.ts",
+              "corpus/cjs-class-hierarchy-npm/main.ts",
+              "corpus/cjs-namespace-import-assigning/main.ts",
+              "corpus/define-node-env/main.ts",
+              "corpus/readable-from-inferred-class/main.ts",
+          }
+          pairs = {"base-parent": ("BASE", "PARENT_PREVIEW"), "parent-combined": ("PARENT_PREVIEW", "PREVIEW"),
+                   "base-combined": ("BASE", "PREVIEW")}
+          exits = dict(line.split() for line in (root / "exits.txt").read_text().splitlines())
+          assert exits.keys() == pairs.keys()
+          for pair, (old, new) in pairs.items():
+              report = json.loads((root / f"{pair}.json").read_text())
+              expected = (root / f"{pair}.txt").read_text().splitlines()
+              rows = report["programs"]
+              assert len(expected) == len(rows) == 10 and set(expected) == affected | {control}
+              assert sorted(expected) == sorted(row["id"] for row in rows)
+              for side, ref in [("baseline", old), ("candidate", new)]:
+                  revision = report["trees"][side]["revision"]
+                  assert len(revision) >= 7 and os.environ[ref].startswith(revision)
+              assert report["allow"] is None and report["allowPrograms"] is None and report["runtime"] is None
+              assert {row["verdict"] for row in rows} <= {"identical", "differs"}
+              changed = {row["id"] for row in rows if row["verdict"] == "differs"}
+              assert control not in changed and not report["globalFailures"]
+              assert int(exits[pair]) == (1 if changed else 0)
+              assert report["verdict"] == ("fail" if changed else "pass")
+              print(pair, "exit", exits[pair], "changed", sorted(changed), flush=True)
+              if pair == "base-combined":
+                  assert changed == affected, "original nine differences did not reproduce"
+          sys.exit(max(map(int, exits.values())))
           PY
-          exit "$status"
       - name: Retain the inventory and program-level results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: shared-function-zero-cost-shard-1
+          name: shared-function-zero-cost-attribution
           path: ${{ runner.temp }}/zero-cost-results
           if-no-files-found: warn
           retention-days: 7
