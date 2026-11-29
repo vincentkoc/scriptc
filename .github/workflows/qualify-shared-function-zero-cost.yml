@@ -1,4 +1,4 @@
-name: Attribute shared-function corpus differences
+name: Attribute CommonJS retry corpus differences
 
 on:
   push:
@@ -14,12 +14,12 @@ jobs:
     timeout-minutes: 180
     env:
       BASE: ddbbc1e30b7aad565d8805d142688ced0a3bd5b6
-      HEAD_SHA: b7555d251edce92d441e8ec21e8858cce84bb161
-      PREVIEW: fad1bed403675aa899c2afa8e229971747c0f3b1
-      PREVIEW_TREE: c1163e0cc41a08e9b3794e41864c608ef38f26d5
-      PARENT_HEAD: 82188e9e43ffb3583a3b0dc4f53fa5c16ff7416a
-      PARENT_PREVIEW: 00d8ac1cdfea801d8537a58f29f7480ba267054b
-      PARENT_TREE: 3aa33905b2a463ceb2614c64eccf8eec7488011c
+      HEAD_SHA: 82188e9e43ffb3583a3b0dc4f53fa5c16ff7416a
+      PREVIEW: 00d8ac1cdfea801d8537a58f29f7480ba267054b
+      PREVIEW_TREE: 3aa33905b2a463ceb2614c64eccf8eec7488011c
+      PARENT_HEAD: 39605f383b68abdd0743b7deaf8954b43ac9dc2d
+      PARENT_PREVIEW: 50581cb51ad1c6905e242fbbf0799a18693b8d3e
+      PARENT_TREE: 31589c7ee1dd7cc1b2d4382fabaac7841572b751
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - name: Check out the frozen upstream merge preview
@@ -36,7 +36,7 @@ jobs:
           ref: ${{ env.BASE }}
           path: comparison-baseline
           persist-credentials: false
-      - name: Check out the CommonJS parent on the same upstream base
+      - name: Check out the shared-export parent on the same upstream base
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: vercel-labs/scriptc
@@ -97,11 +97,11 @@ jobs:
           result="$RUNNER_TEMP/zero-cost-results"
           mkdir "$result"
           only='^corpus/(6819-node-island-fenced|6825-node-island-init-fence|8411-dynamic-base-keyed-instances|9554-typeroots-named-types|9930-node-island-var-require-call|9995-buffer-alloc-untyped-fill|cjs-class-hierarchy-npm|cjs-namespace-import-assigning|define-node-env|readable-from-inferred-class)/main[.]ts$'
-          for pair in base-parent parent-combined base-combined; do
+          for pair in base-shared-exports shared-exports-cjs base-cjs; do
             case "$pair" in
-              base-parent) old="$RUNNER_TEMP/baseline"; new="$RUNNER_TEMP/parent" ;;
-              parent-combined) old="$RUNNER_TEMP/parent"; new="$GITHUB_WORKSPACE" ;;
-              base-combined) old="$RUNNER_TEMP/baseline"; new="$GITHUB_WORKSPACE" ;;
+              base-shared-exports) old="$RUNNER_TEMP/baseline"; new="$RUNNER_TEMP/parent" ;;
+              shared-exports-cjs) old="$RUNNER_TEMP/parent"; new="$GITHUB_WORKSPACE" ;;
+              base-cjs) old="$RUNNER_TEMP/baseline"; new="$GITHUB_WORKSPACE" ;;
             esac
             gate=(node scripts/zero-cost-gate.mjs "--baseline=$old" "--candidate=$new"
                   --programs=baseline --set=corpus --corpus=ts "--only=$only"
@@ -126,8 +126,8 @@ jobs:
               "corpus/define-node-env/main.ts",
               "corpus/readable-from-inferred-class/main.ts",
           }
-          pairs = {"base-parent": ("BASE", "PARENT_PREVIEW"), "parent-combined": ("PARENT_PREVIEW", "PREVIEW"),
-                   "base-combined": ("BASE", "PREVIEW")}
+          pairs = {"base-shared-exports": ("BASE", "PARENT_PREVIEW"), "shared-exports-cjs": ("PARENT_PREVIEW", "PREVIEW"),
+                   "base-cjs": ("BASE", "PREVIEW")}
           exits = dict(line.split() for line in (root / "exits.txt").read_text().splitlines())
           assert exits.keys() == pairs.keys()
           for pair, (old, new) in pairs.items():
@@ -146,7 +146,7 @@ jobs:
               assert int(exits[pair]) == (1 if changed else 0)
               assert report["verdict"] == ("fail" if changed else "pass")
               print(pair, "exit", exits[pair], "changed", sorted(changed), flush=True)
-              if pair == "base-combined":
+              if pair == "base-cjs":
                   assert changed == affected, "original nine differences did not reproduce"
           sys.exit(max(map(int, exits.values())))
           PY
@@ -154,7 +154,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: shared-function-zero-cost-attribution
+          name: commonjs-zero-cost-attribution
           path: ${{ runner.temp }}/zero-cost-results
           if-no-files-found: warn
           retention-days: 7
